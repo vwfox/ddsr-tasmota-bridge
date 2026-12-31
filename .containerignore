@@ -4,3 +4,5 @@ test
 *.bak*
 .git
 *.ts
+**/*.bak*
+**/*.log

@@ -1,4 +1,4 @@
-# The Tasmota bridge as an image (ghcr.io/vwfox/ddsr-tasmota-bridge), built by build-image.sh for
+# The Tasmota bridge as an image (ghcr.io/vwfox/tasmota-bridge), built by build-image.sh for
 # amd64 and arm64. dist/bridge.mjs is self-contained (esbuild bundle of bridge.ts with mqtt and
 # the DDSR client, `node build.mjs`): the image needs Node and nothing else. Before, it ran in
 # the Node-RED image only for its Node.
