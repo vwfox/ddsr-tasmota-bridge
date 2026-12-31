@@ -28139,6 +28139,7 @@ var require_sax = __commonJS({
 // bridge.ts
 var import_mqtt = __toESM(require_build2());
 import { createServer } from "node:http";
+import { hostname } from "node:os";
 
 // ../emf.services/ddsr-ts-client/packages/ddsr-client/dist/api/errors.js
 var DdsrClientError = class extends Error {
@@ -55508,25 +55509,12 @@ function toArray3(value) {
   return [...list2];
 }
 
-// bridge.ts
-var env = (name, fallback) => process.env[name] ?? fallback;
-var BROKER_URL = env("BROKER_URL", "http://192.168.50.10:8887/ddsr/rest");
-var MQTT_URL = env("MQTT_URL", "mqtt://localhost:1883");
-var DEVICE_TOPIC = env("DEVICE_TOPIC", "tasmota_6643AC");
-var DEVICE_ID = env("DEVICE_ID", "6643AC");
-var DEVICE_MAC = env("DEVICE_MAC", "80:7d:3a:66:43:ac");
-var RELAYS = Number(env("RELAYS", "8"));
-var PORT = Number(env("PORT", "8895"));
-var PUBLIC_HOST = env("PUBLIC_HOST", `http://192.168.50.10:${PORT}`);
-var PROVIDER_NAME = env("PROVIDER_NAME", `tasmota-bridge-${DEVICE_ID}`);
-var COMMAND_TIMEOUT_MS = Number(env("COMMAND_TIMEOUT_MS", "3000"));
-var OFFLINE_GRACE_MS = Number(env("OFFLINE_GRACE_MS", "15000"));
-var CORS_ORIGIN = env("CORS_ORIGIN", "*");
-var log = (m) => console.log(`${(/* @__PURE__ */ new Date()).toISOString()} [tasmota-bridge] ${m}`);
-var basePathOf = (n) => `/tasmota/${DEVICE_ID}/relay/${n}`;
+// document.ts
 var CONTRACT = "zigbee.OnOff";
 var ZIGBEE_NS = "urn:zigbee-model:core:1.0";
-function document2(n) {
+var basePathOf = (deviceId, n) => `/tasmota/${deviceId}/relay/${n}`;
+var xml = (v) => v.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+function document2(o, n) {
   const op = (i) => `/1/@operations.${i}`;
   const flavor = (i, name, method, path) => `
         <operationFlavors xsi:type="services:RestOperationFlavor" name="${CONTRACT}.${name}" operation="${op(i)}"
@@ -55534,17 +55522,21 @@ function document2(n) {
           <consumes>application/json</consumes>
           <produces>application/json</produces>
         </operationFlavors>`;
+  const scheme = o.issuer ? `
+        <securitySchemes xsi:type="services:BearerTokenScheme" name="portal" issuer="${xml(o.issuer)}">${o.audience ? `
+          <audiences>${xml(o.audience)}</audiences>` : ""}
+        </securitySchemes>` : "";
   const impl = (n2) => `
-    <implementations name="${PROVIDER_NAME}-relay${n2}" version="1.0.0"
-        implementationId="tasmota:${DEVICE_ID}:relay:${n2}"
-        description="Relay ${n2} of Tasmota device ${DEVICE_TOPIC}, bridged from MQTT."
+    <implementations name="${xml(o.provider)}-relay${n2}" version="1.0.0"
+        implementationId="tasmota:${o.deviceId}:relay:${n2}"
+        description="Relay ${n2} of Tasmota device ${xml(o.deviceTopic)}, bridged from MQTT."
         serviceInterfaces="/1">
-      <flavors xsi:type="services:RestFlavor" name="rest" kind="REST" host="${PUBLIC_HOST}" basePath="${basePathOf(n2)}">${flavor(0, "on", "POST", "/on")}${flavor(1, "off", "POST", "/off")}${flavor(2, "toggle", "POST", "/toggle")}${flavor(3, "getState", "GET", "")}
+      <flavors xsi:type="services:RestFlavor" name="rest" kind="REST" host="${xml(o.publicHost)}" basePath="${basePathOf(o.deviceId, n2)}">${scheme}${flavor(0, "on", "POST", "/on")}${flavor(1, "off", "POST", "/off")}${flavor(2, "toggle", "POST", "/toggle")}${flavor(3, "getState", "GET", "")}
       </flavors>
       <properties xsi:type="services:StringProperty" name="ddsr.provider.lang" value="typescript"/>
-      <properties xsi:type="services:StringProperty" name="device.mac" value="${DEVICE_MAC}"/>
-      <properties xsi:type="services:StringProperty" name="device.name" value="board-${DEVICE_ID}"/>
-      <properties xsi:type="services:StringProperty" name="tasmota.topic" value="${DEVICE_TOPIC}"/>
+      <properties xsi:type="services:StringProperty" name="device.mac" value="${xml(o.deviceMac)}"/>
+      <properties xsi:type="services:StringProperty" name="device.name" value="board-${o.deviceId}"/>
+      <properties xsi:type="services:StringProperty" name="tasmota.topic" value="${xml(o.deviceTopic)}"/>
       <properties xsi:type="services:IntProperty" name="switch.channel" value="${n2}"/>
     </implementations>`;
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -55552,7 +55544,7 @@ function document2(n) {
     xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
     xmlns:ecore="http://www.eclipse.org/emf/2002/Ecore"
     xmlns:services="http://eclipse.org/fennec/services/1.0">
-  <services:ServiceProvider name="${PROVIDER_NAME}">${impl(n)}
+  <services:ServiceProvider name="${xml(o.provider)}">${impl(n)}
   </services:ServiceProvider>
   <services:ServiceInterface name="${CONTRACT}" version="1.0.0" description="Switchable output (cluster genOnOff).">
     <operations name="on"/>
@@ -55567,15 +55559,108 @@ function document2(n) {
 </xmi:XMI>
 `;
 }
+
+// portal.ts
+import { readFileSync } from "node:fs";
+function portalFromEnv(env2 = process.env) {
+  if (!env2.DDSR_TOKEN_URI) return void 0;
+  let secret = env2.DDSR_SECRET;
+  if (!secret) {
+    const file = env2.DDSR_SECRET_FILE || "/run/secrets/ddsr_client_secret";
+    try {
+      secret = readFileSync(file, "utf8").trim();
+    } catch (e) {
+      throw new Error(`DDSR_TOKEN_URI is set, but there is no secret in ${file}: ${e.message}`);
+    }
+  }
+  if (!env2.DDSR_CLIENT_ID) throw new Error("DDSR_TOKEN_URI is set, but DDSR_CLIENT_ID is not");
+  return {
+    tokenUri: env2.DDSR_TOKEN_URI,
+    clientId: env2.DDSR_CLIENT_ID,
+    secret,
+    issuer: env2.DDSR_ISSUER || void 0,
+    audience: env2.DDSR_AUDIENCE || void 0
+  };
+}
+var Bearer = class {
+  token;
+  access;
+  fetcher;
+  constructor(access2, fetcher = (...a) => fetch(...a)) {
+    this.access = access2;
+    this.fetcher = fetcher;
+  }
+  /** The Authorization header, or nothing without an access. */
+  async header() {
+    const a = this.access;
+    if (!a) return {};
+    if (!this.token || this.token.until < Date.now()) {
+      const basic = Buffer.from(`${encodeURIComponent(a.clientId)}:${encodeURIComponent(a.secret)}`).toString("base64");
+      const r = await this.fetcher(a.tokenUri, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", authorization: `Basic ${basic}` },
+        body: "grant_type=client_credentials&scope=ddsr-broker"
+      });
+      if (!r.ok) throw new Error(`token: HTTP ${r.status} ${(await r.text()).slice(0, 200)}`);
+      const t = await r.json();
+      this.token = { value: t.access_token, until: Date.now() + Math.max(10, (t.expires_in ?? 60) - 30) * 1e3 };
+    }
+    return { authorization: `Bearer ${this.token.value}` };
+  }
+  /** Forgets the token, after the broker refused it (401). */
+  invalidate() {
+    this.token = void 0;
+  }
+};
+async function fetchWithBearer(bearer, input, init = {}, fetcher = (...a) => fetch(...a)) {
+  const call = async () => {
+    const headers = new Headers(init.headers ?? (input instanceof Request ? input.headers : void 0));
+    for (const [k, v] of Object.entries(await bearer.header())) headers.set(k, v);
+    return fetcher(input, { ...init, headers });
+  };
+  const first = await call();
+  if (first.status !== 401) return first;
+  bearer.invalidate();
+  return call();
+}
+function bearerFetch(bearer, fetcher = (...a) => fetch(...a)) {
+  return ((input, init) => fetchWithBearer(bearer, input, init, fetcher));
+}
+
+// bridge.ts
+var env = (name, fallback) => process.env[name] || fallback;
+var access = portalFromEnv();
+var BROKER_URL = env("BROKER_URL", "http://192.168.50.10:8887/ddsr/rest");
+var MQTT_URL = env("MQTT_URL", "mqtt://localhost:1883");
+var DEVICE_TOPIC = env("DEVICE_TOPIC", "tasmota_6643AC");
+var DEVICE_ID = env("DEVICE_ID", "6643AC");
+var DEVICE_MAC = env("DEVICE_MAC", "80:7d:3a:66:43:ac");
+var RELAYS = Number(env("RELAYS", "8"));
+var PORT = Number(env("PORT", "8895"));
+var PUBLIC_HOST = env("PUBLIC_HOST", `http://192.168.50.10:${PORT}`);
+var PROVIDER_NAME = env("PROVIDER_NAME", access?.clientId ?? `tasmota-bridge-${DEVICE_ID}`);
+var COMMAND_TIMEOUT_MS = Number(env("COMMAND_TIMEOUT_MS", "3000"));
+var OFFLINE_GRACE_MS = Number(env("OFFLINE_GRACE_MS", "15000"));
+var CORS_ORIGIN = env("CORS_ORIGIN", "*");
+var log = (m) => console.log(`${(/* @__PURE__ */ new Date()).toISOString()} [tasmota-bridge] ${m}`);
+var documentOptions = {
+  provider: PROVIDER_NAME,
+  deviceId: DEVICE_ID,
+  deviceTopic: DEVICE_TOPIC,
+  deviceMac: DEVICE_MAC,
+  publicHost: PUBLIC_HOST,
+  issuer: access?.issuer,
+  audience: access?.audience
+};
 var units = Array.from({ length: RELAYS }, (_, i) => {
-  const read = deserializeFromXmi(document2(i + 1), `memory:/tasmota-bridge-relay${i + 1}.xmi`);
+  const read = deserializeFromXmi(document2(documentOptions, i + 1), `memory:/tasmota-bridge-relay${i + 1}.xmi`);
   const roots = Array.isArray(read) ? read : [read];
   const byClass = (name) => roots.find((r) => r.eClass().getName() === name);
   const provider = byClass("ServiceProvider");
   return { provider, impl: toArray2(provider.implementations)[0], contract: byClass("ServiceInterface") };
 });
 var contract = units[0].contract;
-var client = import_mqtt.default.connect(MQTT_URL, { clientId: `ddsr-bridge-${DEVICE_ID}-${process.pid}`, reconnectPeriod: 2e3 });
+var client = import_mqtt.default.connect(MQTT_URL, { clientId: `ddsr-bridge-${DEVICE_ID}-${hostname()}-${process.pid}`, reconnectPeriod: 2e3 });
 var waiter;
 var queue = Promise.resolve();
 var lastKnown = /* @__PURE__ */ new Map();
@@ -55679,10 +55764,14 @@ var server = createServer((request, response) => {
 });
 var ddsr2 = DdsrClientImpl.create({
   brokerUrl: BROKER_URL,
-  requestor: `${PROVIDER_NAME}-publisher`,
+  requestor: access ? PROVIDER_NAME : `${PROVIDER_NAME}-publisher`,
   originLabel: PROVIDER_NAME,
-  consumerId: PROVIDER_NAME
+  // on a broker with sign-in the session's consumer is the name the token carries
+  consumerId: PROVIDER_NAME,
+  // the token goes on the broker's calls (and its event stream) only
+  fetchFn: bearerFetch(new Bearer(access))
 });
+if (access) log(`registering as client ${access.clientId} at ${BROKER_URL}`);
 var registrations = [];
 var offlineTimer;
 var transition = Promise.resolve();
@@ -55714,7 +55803,7 @@ function deviceAvailability(isOnline) {
 }
 async function main() {
   await new Promise((resolve) => server.listen(PORT, resolve));
-  log(`serving ${RELAYS} relays under ${PUBLIC_HOST}/tasmota/${DEVICE_ID}/relay/<n>`);
+  log(`serving ${RELAYS} relays under ${PUBLIC_HOST}/tasmota/${DEVICE_ID}/relay/<n> on port ${PORT}`);
   log(`${CONTRACT} sd1: ${fingerprint(contract)}`);
   await ddsr2.catalog.ensureEntry(contract);
   attachShutdownHooks(ddsr2, {

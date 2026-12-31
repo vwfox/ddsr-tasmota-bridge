@@ -21,18 +21,30 @@
  * withdraws (after a grace period), Online announces again; SIGTERM
  * withdraws before the endpoint stops (FR-P3).
  *
+ * Environment: BROKER_URL, MQTT_URL, DEVICE_TOPIC, DEVICE_ID, DEVICE_MAC, RELAYS, PORT,
+ * PUBLIC_HOST (where callers reach the relays; in the portal its gateway), PROVIDER_NAME,
+ * COMMAND_TIMEOUT_MS, OFFLINE_GRACE_MS, CORS_ORIGIN; in the portal also DDSR_TOKEN_URI,
+ * DDSR_CLIENT_ID, DDSR_SECRET_FILE, DDSR_ISSUER, DDSR_AUDIENCE (portal.ts). An empty value
+ * counts as unset.
+ *
  * Hard-wired on purpose: the mapping below (topic, payload, answer key)
  * is exactly what a declarative binding model would later have to express.
  */
 
 import { createServer } from 'node:http';
+import { hostname } from 'node:os';
 import mqtt from 'mqtt';
 import { DdsrClientImpl, attachShutdownHooks, deserializeFromXmi, fingerprint, toArray } from '@ddsr/client';
 import type { Registration } from '@ddsr/client';
 import { restDispatcher } from '@ddsr/flavor-rest';
 import type { RestFlavor, ServiceImplementation, ServiceInterface, ServiceProvider } from '@ddsr/model';
+import { CONTRACT, document as relayDocument } from './document.ts';
+import { Bearer, bearerFetch, portalFromEnv } from './portal.ts';
 
-const env = (name: string, fallback: string) => process.env[name] ?? fallback;
+// an empty value counts as none: the portal hands over a setting left empty as ""
+const env = (name: string, fallback: string) => process.env[name] || fallback;
+// In the portal: the token of the application's own client for the broker (portal.ts)
+const access = portalFromEnv();
 const BROKER_URL = env('BROKER_URL', 'http://192.168.50.10:8887/ddsr/rest');
 const MQTT_URL = env('MQTT_URL', 'mqtt://localhost:1883');
 const DEVICE_TOPIC = env('DEVICE_TOPIC', 'tasmota_6643AC');
@@ -41,74 +53,25 @@ const DEVICE_MAC = env('DEVICE_MAC', '80:7d:3a:66:43:ac');
 const RELAYS = Number(env('RELAYS', '8'));
 const PORT = Number(env('PORT', '8895'));
 const PUBLIC_HOST = env('PUBLIC_HOST', `http://192.168.50.10:${PORT}`);
-const PROVIDER_NAME = env('PROVIDER_NAME', `tasmota-bridge-${DEVICE_ID}`);
+// at a broker with sign-in the provider is the client the token names
+const PROVIDER_NAME = env('PROVIDER_NAME', access?.clientId ?? `tasmota-bridge-${DEVICE_ID}`);
 const COMMAND_TIMEOUT_MS = Number(env('COMMAND_TIMEOUT_MS', '3000'));
 const OFFLINE_GRACE_MS = Number(env('OFFLINE_GRACE_MS', '15000'));
 // Browser consumers (ddsr-ui "Bedienen", the board) call the relays from another origin.
 const CORS_ORIGIN = env('CORS_ORIGIN', '*');
 
 const log = (m: string) => console.log(`${new Date().toISOString()} [tasmota-bridge] ${m}`);
-const basePathOf = (n: number) => `/tasmota/${DEVICE_ID}/relay/${n}`;
 
 // --- the document: contract + one implementation per relay ---------------
-// The contract is zigbee.OnOff as the zigbee-runtime puts it into the catalog
-// (derived from the OnOff capability of zigbee.ecore). It must stay identical
-// to that entry - same operations, same getState type - or the fingerprints
-// (sd1) differ and a consumer asking for zigbee.OnOff would not take these.
-const CONTRACT = 'zigbee.OnOff';
-const ZIGBEE_NS = 'urn:zigbee-model:core:1.0';
-
-function document(n: number): string {
-  const op = (i: number) => `/1/@operations.${i}`;
-  const flavor = (i: number, name: string, method: string, path: string) => `
-        <operationFlavors xsi:type="services:RestOperationFlavor" name="${CONTRACT}.${name}" operation="${op(i)}"
-            method="${method}" path="${path}" returnCodes="200">
-          <consumes>application/json</consumes>
-          <produces>application/json</produces>
-        </operationFlavors>`;
-  const impl = (n: number) => `
-    <implementations name="${PROVIDER_NAME}-relay${n}" version="1.0.0"
-        implementationId="tasmota:${DEVICE_ID}:relay:${n}"
-        description="Relay ${n} of Tasmota device ${DEVICE_TOPIC}, bridged from MQTT."
-        serviceInterfaces="/1">
-      <flavors xsi:type="services:RestFlavor" name="rest" kind="REST" host="${PUBLIC_HOST}" basePath="${basePathOf(n)}">${
-        flavor(0, 'on', 'POST', '/on')}${
-        flavor(1, 'off', 'POST', '/off')}${
-        flavor(2, 'toggle', 'POST', '/toggle')}${
-        flavor(3, 'getState', 'GET', '')}
-      </flavors>
-      <properties xsi:type="services:StringProperty" name="ddsr.provider.lang" value="typescript"/>
-      <properties xsi:type="services:StringProperty" name="device.mac" value="${DEVICE_MAC}"/>
-      <properties xsi:type="services:StringProperty" name="device.name" value="board-${DEVICE_ID}"/>
-      <properties xsi:type="services:StringProperty" name="tasmota.topic" value="${DEVICE_TOPIC}"/>
-      <properties xsi:type="services:IntProperty" name="switch.channel" value="${n}"/>
-    </implementations>`;
-  return `<?xml version="1.0" encoding="UTF-8"?>
-<xmi:XMI xmi:version="2.0" xmlns:xmi="http://www.omg.org/XMI"
-    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-    xmlns:ecore="http://www.eclipse.org/emf/2002/Ecore"
-    xmlns:services="http://eclipse.org/fennec/services/1.0">
-  <services:ServiceProvider name="${PROVIDER_NAME}">${impl(n)}
-  </services:ServiceProvider>
-  <services:ServiceInterface name="${CONTRACT}" version="1.0.0" description="Switchable output (cluster genOnOff).">
-    <operations name="on"/>
-    <operations name="off"/>
-    <operations name="toggle"/>
-    <operations name="getState" description="Current OnOff state of the device.">
-      <returnValue name="state" type="OnOff">
-        <eType xsi:type="ecore:EClass" href="${ZIGBEE_NS}#//OnOff"/>
-      </returnValue>
-    </operations>
-  </services:ServiceInterface>
-</xmi:XMI>
-`;
-}
-
 // The broker takes exactly one implementation per publish: one document
 // per relay, each with its own copy of the (identical) contract.
 type Unit = { provider: ServiceProvider; impl: ServiceImplementation; contract: ServiceInterface };
+const documentOptions = {
+  provider: PROVIDER_NAME, deviceId: DEVICE_ID, deviceTopic: DEVICE_TOPIC, deviceMac: DEVICE_MAC, publicHost: PUBLIC_HOST,
+  issuer: access?.issuer, audience: access?.audience,
+};
 const units: Unit[] = Array.from({ length: RELAYS }, (_, i) => {
-  const read = deserializeFromXmi(document(i + 1), `memory:/tasmota-bridge-relay${i + 1}.xmi`);
+  const read = deserializeFromXmi(relayDocument(documentOptions, i + 1), `memory:/tasmota-bridge-relay${i + 1}.xmi`);
   const roots = Array.isArray(read) ? read : [read];
   const byClass = <T>(name: string) =>
     roots.find(r => (r as unknown as { eClass(): { getName(): string } }).eClass().getName() === name) as unknown as T;
@@ -118,7 +81,7 @@ const units: Unit[] = Array.from({ length: RELAYS }, (_, i) => {
 const contract = units[0].contract;
 
 // --- the command port: MQTT, one command in flight per device -------------
-const client = mqtt.connect(MQTT_URL, { clientId: `ddsr-bridge-${DEVICE_ID}-${process.pid}`, reconnectPeriod: 2000 });
+const client = mqtt.connect(MQTT_URL, { clientId: `ddsr-bridge-${DEVICE_ID}-${hostname()}-${process.pid}`, reconnectPeriod: 2000 });
 type Waiter = { key: string; resolve: (v: boolean) => void };
 let waiter: Waiter | undefined;
 let queue: Promise<unknown> = Promise.resolve();
@@ -229,10 +192,14 @@ const server = createServer((request, response) => {
 // --- DDSR lifecycle ------------------------------------------------------
 const ddsr = DdsrClientImpl.create({
   brokerUrl: BROKER_URL,
-  requestor: `${PROVIDER_NAME}-publisher`,
+  requestor: access ? PROVIDER_NAME : `${PROVIDER_NAME}-publisher`,
   originLabel: PROVIDER_NAME,
+  // on a broker with sign-in the session's consumer is the name the token carries
   consumerId: PROVIDER_NAME,
+  // the token goes on the broker's calls (and its event stream) only
+  fetchFn: bearerFetch(new Bearer(access)),
 });
+if (access) log(`registering as client ${access.clientId} at ${BROKER_URL}`);
 let registrations: Registration[] = [];
 let offlineTimer: NodeJS.Timeout | undefined;
 let transition: Promise<void> = Promise.resolve();
@@ -268,7 +235,7 @@ function deviceAvailability(isOnline: boolean): void {
 
 async function main(): Promise<void> {
   await new Promise<void>(resolve => server.listen(PORT, resolve));
-  log(`serving ${RELAYS} relays under ${PUBLIC_HOST}/tasmota/${DEVICE_ID}/relay/<n>`);
+  log(`serving ${RELAYS} relays under ${PUBLIC_HOST}/tasmota/${DEVICE_ID}/relay/<n> on port ${PORT}`);
   log(`${CONTRACT} sd1: ${fingerprint(contract)}`);
   await ddsr.catalog.ensureEntry(contract);
   attachShutdownHooks(ddsr, {
