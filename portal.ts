@@ -77,6 +77,21 @@ export class Bearer {
     return { authorization: `Bearer ${this.token.value}` };
   }
 
+  /**
+   * The subject of the token (its claim sub), or nothing without an access: the broker names a
+   * session by the subject of whoever opens it, not by the client id.
+   */
+  async subject(): Promise<string | undefined> {
+    const value = (await this.header()).authorization?.slice('Bearer '.length);
+    if (!value) return undefined;
+    try {
+      const sub = JSON.parse(Buffer.from(value.split('.')[1] ?? '', 'base64url').toString('utf8')).sub;
+      return typeof sub === 'string' && sub ? sub : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   /** Forgets the token, after the broker refused it (401). */
   invalidate(): void {
     this.token = undefined;

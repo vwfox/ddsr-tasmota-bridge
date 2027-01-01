@@ -28137,7 +28137,7 @@ var require_sax = __commonJS({
 });
 
 // bridge.ts
-var import_mqtt = __toESM(require_build2());
+var import_mqtt = __toESM(require_build2(), 1);
 import { createServer } from "node:http";
 import { hostname } from "node:os";
 
@@ -55607,31 +55607,100 @@ var Bearer = class {
     }
     return { authorization: `Bearer ${this.token.value}` };
   }
+  /**
+   * The subject of the token (its claim sub), or nothing without an access: the broker names a
+   * session by the subject of whoever opens it, not by the client id.
+   */
+  async subject() {
+    const value = (await this.header()).authorization?.slice("Bearer ".length);
+    if (!value) return void 0;
+    try {
+      const sub = JSON.parse(Buffer.from(value.split(".")[1] ?? "", "base64url").toString("utf8")).sub;
+      return typeof sub === "string" && sub ? sub : void 0;
+    } catch {
+      return void 0;
+    }
+  }
   /** Forgets the token, after the broker refused it (401). */
   invalidate() {
     this.token = void 0;
   }
 };
-async function fetchWithBearer(bearer, input, init = {}, fetcher = (...a) => fetch(...a)) {
+async function fetchWithBearer(bearer2, input, init = {}, fetcher = (...a) => fetch(...a)) {
   const call = async () => {
     const headers = new Headers(init.headers ?? (input instanceof Request ? input.headers : void 0));
-    for (const [k, v] of Object.entries(await bearer.header())) headers.set(k, v);
+    for (const [k, v] of Object.entries(await bearer2.header())) headers.set(k, v);
     return fetcher(input, { ...init, headers });
   };
   const first = await call();
   if (first.status !== 401) return first;
-  bearer.invalidate();
+  bearer2.invalidate();
   return call();
 }
-function bearerFetch(bearer, fetcher = (...a) => fetch(...a)) {
-  return ((input, init) => fetchWithBearer(bearer, input, init, fetcher));
+function bearerFetch(bearer2, fetcher = (...a) => fetch(...a)) {
+  return ((input, init) => fetchWithBearer(bearer2, input, init, fetcher));
+}
+
+// mqtt-access.ts
+import { readFileSync as readFileSync2 } from "node:fs";
+function mqttAccessFromEnv(env2, defaults) {
+  const get = (name) => env2[name] || void 0;
+  const file = (name) => {
+    const path = get(name);
+    if (!path) return void 0;
+    try {
+      return readFileSync2(path);
+    } catch (e) {
+      throw new Error(`${name}: cannot read ${path} (${e.code ?? "error"})`);
+    }
+  };
+  const url = get("MQTT_URL") ?? defaults.url;
+  const options = { clientId: get("MQTT_CLIENT_ID") ?? defaults.clientId };
+  const username = get("MQTT_USERNAME");
+  if (username) options.username = username;
+  const passwordFile = file("MQTT_PASSWORD_FILE");
+  const password = passwordFile ? passwordFile.toString().trim() : get("MQTT_PASSWORD");
+  if (password) options.password = password;
+  const ca = file("MQTT_CA_FILE");
+  const cert = file("MQTT_CERT_FILE");
+  const key = file("MQTT_KEY_FILE");
+  if (!cert !== !key) throw new Error("MQTT_CERT_FILE and MQTT_KEY_FILE go together");
+  if (ca) options.ca = ca;
+  if (cert) {
+    options.cert = cert;
+    options.key = key;
+  }
+  const tls = /^(mqtts|wss):/i.test(url);
+  if ((ca || cert) && !tls) throw new Error(`MQTT_URL ${url} is not TLS (mqtts://), but TLS files are set`);
+  if (tls) options.rejectUnauthorized = true;
+  return { url, options, prefix: topicPrefix(get("MQTT_TOPIC_PREFIX")) };
+}
+function topicPrefix(value) {
+  if (!value) return "";
+  const prefix = value.replace(/^\/+/, "").replace(/\/*$/, "/");
+  const levels = prefix.slice(0, -1).split("/");
+  if (levels.some((l) => l === "" || /[+#\u0000-\u001f\u007f]/.test(l)) || prefix.startsWith("$") || prefix.length > 200) {
+    throw new Error(`MQTT_TOPIC_PREFIX ${JSON.stringify(value)} is not a valid topic prefix`);
+  }
+  return prefix;
+}
+function outgoing(prefix, topic) {
+  return prefix + topic;
+}
+function incoming(prefix, topic) {
+  if (!topic.startsWith(prefix)) return void 0;
+  return topic.slice(prefix.length);
+}
+function describe(access2) {
+  const o = access2.options;
+  const how = [o.cert ? "client certificate" : "", o.username ? `user ${String(o.username)}` : "", o.password ? "password" : ""].filter(Boolean).join(", ") || "anonymous";
+  return `${access2.url.replace(/\/\/[^@/]*@/, "//\u2026@")} (${how}${access2.prefix ? `, topics below ${access2.prefix}` : ""})`;
 }
 
 // bridge.ts
 var env = (name, fallback) => process.env[name] || fallback;
 var access = portalFromEnv();
 var BROKER_URL = env("BROKER_URL", "http://192.168.50.10:8887/ddsr/rest");
-var MQTT_URL = env("MQTT_URL", "mqtt://localhost:1883");
 var DEVICE_TOPIC = env("DEVICE_TOPIC", "tasmota_6643AC");
 var DEVICE_ID = env("DEVICE_ID", "6643AC");
 var DEVICE_MAC = env("DEVICE_MAC", "80:7d:3a:66:43:ac");
@@ -55660,7 +55729,8 @@ var units = Array.from({ length: RELAYS }, (_, i) => {
   return { provider, impl: toArray2(provider.implementations)[0], contract: byClass("ServiceInterface") };
 });
 var contract = units[0].contract;
-var client = import_mqtt.default.connect(MQTT_URL, { clientId: `ddsr-bridge-${DEVICE_ID}-${hostname()}-${process.pid}`, reconnectPeriod: 2e3 });
+var mqttAccess = mqttAccessFromEnv(process.env, { url: "mqtt://localhost:1883", clientId: `ddsr-bridge-${DEVICE_ID}-${hostname()}-${process.pid}` });
+var client = import_mqtt.default.connect(mqttAccess.url, { ...mqttAccess.options, reconnectPeriod: 2e3 });
 var waiter;
 var queue = Promise.resolve();
 var lastKnown = /* @__PURE__ */ new Map();
@@ -55677,7 +55747,7 @@ function command(n, payload) {
       waiter = void 0;
       resolve(v);
     } };
-    client.publish(`cmnd/${DEVICE_TOPIC}/${key}`, payload);
+    client.publish(outgoing(mqttAccess.prefix, `cmnd/${DEVICE_TOPIC}/${key}`), payload);
   });
   const next = queue.then(run, run);
   queue = next.catch(() => void 0);
@@ -55685,10 +55755,12 @@ function command(n, payload) {
 }
 var online = false;
 client.on("connect", () => {
-  log(`MQTT connected to ${MQTT_URL}`);
-  client.subscribe([`stat/${DEVICE_TOPIC}/RESULT`, `tele/${DEVICE_TOPIC}/LWT`, `tele/${DEVICE_TOPIC}/STATE`]);
+  log(`MQTT connected to ${describe(mqttAccess)}`);
+  client.subscribe([`stat/${DEVICE_TOPIC}/RESULT`, `tele/${DEVICE_TOPIC}/LWT`, `tele/${DEVICE_TOPIC}/STATE`].map((t) => outgoing(mqttAccess.prefix, t)));
 });
-client.on("message", (topic, buffer) => {
+client.on("message", (brokerTopic, buffer) => {
+  const topic = incoming(mqttAccess.prefix, brokerTopic);
+  if (topic === void 0) return;
   const text = buffer.toString();
   if (topic.endsWith("/LWT")) {
     deviceAvailability(text.trim() === "Online");
@@ -55762,14 +55834,15 @@ var server = createServer((request, response) => {
     }
   });
 });
+var bearer = new Bearer(access);
 var ddsr2 = DdsrClientImpl.create({
   brokerUrl: BROKER_URL,
   requestor: access ? PROVIDER_NAME : `${PROVIDER_NAME}-publisher`,
   originLabel: PROVIDER_NAME,
-  // on a broker with sign-in the session's consumer is the name the token carries
-  consumerId: PROVIDER_NAME,
+  // on a broker with sign-in a session is named by the subject of its owner's token
+  consumerId: await bearer.subject() ?? PROVIDER_NAME,
   // the token goes on the broker's calls (and its event stream) only
-  fetchFn: bearerFetch(new Bearer(access))
+  fetchFn: bearerFetch(bearer)
 });
 if (access) log(`registering as client ${access.clientId} at ${BROKER_URL}`);
 var registrations = [];

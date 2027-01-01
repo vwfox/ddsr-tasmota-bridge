@@ -21,7 +21,8 @@
  * withdraws (after a grace period), Online announces again; SIGTERM
  * withdraws before the endpoint stops (FR-P3).
  *
- * Environment: BROKER_URL, MQTT_URL, DEVICE_TOPIC, DEVICE_ID, DEVICE_MAC, RELAYS, PORT,
+ * Environment: BROKER_URL, MQTT_URL (and MQTT_TOPIC_PREFIX, MQTT_CA_FILE, MQTT_CERT_FILE, MQTT_KEY_FILE,
+ * MQTT_USERNAME, MQTT_PASSWORD_FILE for prefix and sign-in at the broker, mqtt-access.ts), DEVICE_TOPIC, DEVICE_ID, DEVICE_MAC, RELAYS, PORT,
  * PUBLIC_HOST (where callers reach the relays; in the portal its gateway), PROVIDER_NAME,
  * COMMAND_TIMEOUT_MS, OFFLINE_GRACE_MS, CORS_ORIGIN; in the portal also DDSR_TOKEN_URI,
  * DDSR_CLIENT_ID, DDSR_SECRET_FILE, DDSR_ISSUER, DDSR_AUDIENCE (portal.ts). An empty value
@@ -40,13 +41,13 @@ import { restDispatcher } from '@ddsr/flavor-rest';
 import type { RestFlavor, ServiceImplementation, ServiceInterface, ServiceProvider } from '@ddsr/model';
 import { CONTRACT, document as relayDocument } from './document.ts';
 import { Bearer, bearerFetch, portalFromEnv } from './portal.ts';
+import { describe, incoming, mqttAccessFromEnv, outgoing } from './mqtt-access.ts';
 
 // an empty value counts as none: the portal hands over a setting left empty as ""
 const env = (name: string, fallback: string) => process.env[name] || fallback;
 // In the portal: the token of the application's own client for the broker (portal.ts)
 const access = portalFromEnv();
 const BROKER_URL = env('BROKER_URL', 'http://192.168.50.10:8887/ddsr/rest');
-const MQTT_URL = env('MQTT_URL', 'mqtt://localhost:1883');
 const DEVICE_TOPIC = env('DEVICE_TOPIC', 'tasmota_6643AC');
 const DEVICE_ID = env('DEVICE_ID', '6643AC');
 const DEVICE_MAC = env('DEVICE_MAC', '80:7d:3a:66:43:ac');
@@ -81,7 +82,9 @@ const units: Unit[] = Array.from({ length: RELAYS }, (_, i) => {
 const contract = units[0].contract;
 
 // --- the command port: MQTT, one command in flight per device -------------
-const client = mqtt.connect(MQTT_URL, { clientId: `ddsr-bridge-${DEVICE_ID}-${hostname()}-${process.pid}`, reconnectPeriod: 2000 });
+// the code below uses Tasmota's own topics (cmnd/, stat/, tele/); the prefix is only on the broker
+const mqttAccess = mqttAccessFromEnv(process.env, { url: 'mqtt://localhost:1883', clientId: `ddsr-bridge-${DEVICE_ID}-${hostname()}-${process.pid}` });
+const client = mqtt.connect(mqttAccess.url, { ...mqttAccess.options, reconnectPeriod: 2000 });
 type Waiter = { key: string; resolve: (v: boolean) => void };
 let waiter: Waiter | undefined;
 let queue: Promise<unknown> = Promise.resolve();
@@ -97,7 +100,7 @@ function command(n: number, payload: string): Promise<boolean> {
       reject(new Error(`no answer from ${DEVICE_TOPIC} for ${key} within ${COMMAND_TIMEOUT_MS} ms`));
     }, COMMAND_TIMEOUT_MS);
     waiter = { key, resolve: (v) => { clearTimeout(timer); waiter = undefined; resolve(v); } };
-    client.publish(`cmnd/${DEVICE_TOPIC}/${key}`, payload);
+    client.publish(outgoing(mqttAccess.prefix, `cmnd/${DEVICE_TOPIC}/${key}`), payload);
   });
   const next = queue.then(run, run);
   queue = next.catch(() => undefined);
@@ -106,10 +109,12 @@ function command(n: number, payload: string): Promise<boolean> {
 
 let online = false;
 client.on('connect', () => {
-  log(`MQTT connected to ${MQTT_URL}`);
-  client.subscribe([`stat/${DEVICE_TOPIC}/RESULT`, `tele/${DEVICE_TOPIC}/LWT`, `tele/${DEVICE_TOPIC}/STATE`]);
+  log(`MQTT connected to ${describe(mqttAccess)}`);
+  client.subscribe([`stat/${DEVICE_TOPIC}/RESULT`, `tele/${DEVICE_TOPIC}/LWT`, `tele/${DEVICE_TOPIC}/STATE`].map((t) => outgoing(mqttAccess.prefix, t)));
 });
-client.on('message', (topic, buffer) => {
+client.on('message', (brokerTopic, buffer) => {
+  const topic = incoming(mqttAccess.prefix, brokerTopic);
+  if (topic === undefined) return;
   const text = buffer.toString();
   if (topic.endsWith('/LWT')) {
     deviceAvailability(text.trim() === 'Online');
@@ -190,14 +195,15 @@ const server = createServer((request, response) => {
 });
 
 // --- DDSR lifecycle ------------------------------------------------------
+const bearer = new Bearer(access);
 const ddsr = DdsrClientImpl.create({
   brokerUrl: BROKER_URL,
   requestor: access ? PROVIDER_NAME : `${PROVIDER_NAME}-publisher`,
   originLabel: PROVIDER_NAME,
-  // on a broker with sign-in the session's consumer is the name the token carries
-  consumerId: PROVIDER_NAME,
+  // on a broker with sign-in a session is named by the subject of its owner's token
+  consumerId: (await bearer.subject()) ?? PROVIDER_NAME,
   // the token goes on the broker's calls (and its event stream) only
-  fetchFn: bearerFetch(new Bearer(access)),
+  fetchFn: bearerFetch(bearer),
 });
 if (access) log(`registering as client ${access.clientId} at ${BROKER_URL}`);
 let registrations: Registration[] = [];

@@ -72,3 +72,12 @@ test('without the portal the document is as before: no scheme', () => {
   assert.doesNotMatch(xml, /securitySchemes/);
   assert.match(xml, /name="tasmota-bridge-6643AC-relay1"/);
 });
+
+test('the session is named by the subject of the token, not by the client id', async () => {
+  const jwt = (claims: object) => `h.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.s`;
+  const tokenOf = (value: string) => (async () => new Response(JSON.stringify({ access_token: value, expires_in: 300 }))) as typeof fetch;
+  assert.equal(await new Bearer(access, tokenOf(jwt({ sub: '1ba747d2-f431', azp: 'app-tasmota' }))).subject(), '1ba747d2-f431');
+  assert.equal(await new Bearer(access, tokenOf(jwt({ azp: 'app-tasmota' }))).subject(), undefined);
+  assert.equal(await new Bearer(access, tokenOf('opaque')).subject(), undefined);
+  assert.equal(await new Bearer(undefined).subject(), undefined);
+});

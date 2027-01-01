@@ -1,6 +1,6 @@
 {
   "name": "ddsr-tasmota-bridge",
-  "version": "0.2.0",
+  "version": "0.2.3",
   "private": true,
   "type": "module",
   "description": "Tasmota relays (MQTT) as DDSR services zigbee.OnOff; dist/bridge.mjs is the bundle (node build.mjs)",
